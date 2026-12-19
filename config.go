@@ -165,10 +165,13 @@ func (c *Config) IsExplicit(fields ...string) bool {
 	return false
 }
 
+// configAlias breaks recursion when unmarshaling Config via encoding/json.
+// Kept at package scope for compatibility with older Yaegi interpreters.
+type configAlias Config
+
 // UnmarshalJSON implements custom JSON unmarshaling to track all explicitly passed configuration keys.
 func (c *Config) UnmarshalJSON(data []byte) error {
-	type rawConfig Config
-	raw := rawConfig(*c)
+	raw := configAlias(*c)
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
