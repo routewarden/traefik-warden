@@ -49,6 +49,54 @@ type RouteWarden struct {
 	responseHandler   *ResponseHandler
 }
 
+// normalizeDoubleEscapedDot replaces an exact pair of backslashes followed by a dot (`\\.`)
+// outside character classes with a single backslash followed by a dot (`\.`).
+// This prevents double-escaped patterns copied from JSON/double-quoted formats into
+// single-quoted YAML or Docker labels from matching a literal backslash + any char instead of `.`.
+// Runs of 1, 3, or 4+ backslashes and character classes like `[\\.]` are left untouched.
+func normalizeDoubleEscapedDot(pattern string) (string, bool) {
+	if !strings.Contains(pattern, `\\.`) {
+		return pattern, false
+	}
+	var b strings.Builder
+	b.Grow(len(pattern))
+	changed := false
+	inCharClass := false
+	for i := 0; i < len(pattern); {
+		ch := pattern[i]
+		if ch == '\\' {
+			j := i
+			for j < len(pattern) && pattern[j] == '\\' {
+				j++
+			}
+			bsCount := j - i
+			if bsCount%2 == 1 && j < len(pattern) {
+				b.WriteString(pattern[i : j+1])
+				i = j + 1
+				continue
+			}
+			if bsCount == 2 && !inCharClass && j < len(pattern) && pattern[j] == '.' {
+				b.WriteByte('\\')
+				b.WriteByte('.')
+				i = j + 1
+				changed = true
+				continue
+			}
+			b.WriteString(pattern[i:j])
+			i = j
+			continue
+		}
+		if !inCharClass && ch == '[' {
+			inCharClass = true
+		} else if inCharClass && ch == ']' {
+			inCharClass = false
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String(), changed
+}
+
 // New creates a new RouteWarden plugin handler.
 func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
 	if config == nil {
@@ -640,6 +688,10 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	for _, p := range allowPatterns {
 		if strings.TrimSpace(p) == "" {
 			continue
+		}
+		if normalized, changed := normalizeDoubleEscapedDot(p); changed {
+			fmt.Fprintf(os.Stderr, "[WARN] routewarden [%s]: normalized double-escaped dot '\\\\.' to '\\.' in allowPatterns (original=%q, normalized=%q); use a single backslash in single-quoted YAML or double-escaped only in JSON/double-quoted formats\n", name, p, normalized)
+			p = normalized
 		}
 		re, err := regexp.Compile(p)
 		if err != nil {
@@ -1246,25 +1298,7 @@ func (rw *RouteWarden) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				(strings.HasPrefix(trimmedBody, "[") && strings.HasSuffix(trimmedBody, "]")) {
 				var jsonVal any
 				if err := json.Unmarshal([]byte(trimmedBody), &jsonVal); err == nil {
-					var extractJSON func(v any)
-					extractJSON = func(v any) {
-						switch val := v.(type) {
-						case string:
-							bodyCandidates = append(bodyCandidates, val)
-							bodyCandidates = append(bodyCandidates, ExtractCandidatePaths("", val, val)...)
-						case []any:
-							for _, item := range val {
-								extractJSON(item)
-							}
-						case map[string]any:
-							for k, item := range val {
-								bodyCandidates = append(bodyCandidates, k)
-								bodyCandidates = append(bodyCandidates, ExtractCandidatePaths("", k, k)...)
-								extractJSON(item)
-							}
-						}
-					}
-					extractJSON(jsonVal)
+					bodyCandidates = extractJSONCandidates(jsonVal, bodyCandidates)
 				}
 			}
 			patternsToCheck := rw.bodyRegexes
@@ -1427,6 +1461,27 @@ func (cfg *Config) applyBotDefense(level string) {
 			cfg.VerifySearchEngineBots = true
 		}
 	}
+}
+
+// extractJSONCandidates recursively extracts string values and object keys from decoded JSON.
+// Kept at package scope instead of a self-referencing closure for older Yaegi interpreters.
+func extractJSONCandidates(v any, out []string) []string {
+	switch val := v.(type) {
+	case string:
+		out = append(out, val)
+		out = append(out, ExtractCandidatePaths("", val, val)...)
+	case []any:
+		for _, item := range val {
+			out = extractJSONCandidates(item, out)
+		}
+	case map[string]any:
+		for k, item := range val {
+			out = append(out, k)
+			out = append(out, ExtractCandidatePaths("", k, k)...)
+			out = extractJSONCandidates(item, out)
+		}
+	}
+	return out
 }
 
 // applyBotDefenseLevel applies preset security configurations for the given level.
