@@ -1298,25 +1298,7 @@ func (rw *RouteWarden) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				(strings.HasPrefix(trimmedBody, "[") && strings.HasSuffix(trimmedBody, "]")) {
 				var jsonVal any
 				if err := json.Unmarshal([]byte(trimmedBody), &jsonVal); err == nil {
-					var extractJSON func(v any)
-					extractJSON = func(v any) {
-						switch val := v.(type) {
-						case string:
-							bodyCandidates = append(bodyCandidates, val)
-							bodyCandidates = append(bodyCandidates, ExtractCandidatePaths("", val, val)...)
-						case []any:
-							for _, item := range val {
-								extractJSON(item)
-							}
-						case map[string]any:
-							for k, item := range val {
-								bodyCandidates = append(bodyCandidates, k)
-								bodyCandidates = append(bodyCandidates, ExtractCandidatePaths("", k, k)...)
-								extractJSON(item)
-							}
-						}
-					}
-					extractJSON(jsonVal)
+					bodyCandidates = extractJSONCandidates(jsonVal, bodyCandidates)
 				}
 			}
 			patternsToCheck := rw.bodyRegexes
@@ -1479,6 +1461,27 @@ func (cfg *Config) applyBotDefense(level string) {
 			cfg.VerifySearchEngineBots = true
 		}
 	}
+}
+
+// extractJSONCandidates recursively extracts string values and object keys from decoded JSON.
+// Kept at package scope instead of a self-referencing closure for older Yaegi interpreters.
+func extractJSONCandidates(v any, out []string) []string {
+	switch val := v.(type) {
+	case string:
+		out = append(out, val)
+		out = append(out, ExtractCandidatePaths("", val, val)...)
+	case []any:
+		for _, item := range val {
+			out = extractJSONCandidates(item, out)
+		}
+	case map[string]any:
+		for k, item := range val {
+			out = append(out, k)
+			out = append(out, ExtractCandidatePaths("", k, k)...)
+			out = extractJSONCandidates(item, out)
+		}
+	}
+	return out
 }
 
 // applyBotDefenseLevel applies preset security configurations for the given level.
