@@ -398,6 +398,122 @@ func TestRouteWarden_AllowPatternsOverride(t *testing.T) {
 			t.Errorf("expected /robots.txt to be blocked when EnableDefaultAllowPatterns is false, got %d", rrRobots.Code)
 		}
 	})
+
+	t.Run("Catch-all blockPatterns with explicit allowPatterns alternation", func(t *testing.T) {
+		cfg := traefik_warden.CreateConfig()
+		cfg.EnableDefaultPatterns = false
+		cfg.EnableDefaultAllowPatterns = false
+		cfg.AllowPatterns = []string{`(?i)^/(favicon\.ico|manifest\.json)$`}
+		cfg.BlockPatterns = []string{`(?i)^/.*$`}
+
+		handler, err := traefik_warden.New(context.Background(), next, cfg, "catchall-allow-override")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		for _, p := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Errorf("expected %s to be allowed over catch-all blockPatterns, got %d", p, rr.Code)
+			}
+		}
+
+		reqBlocked := httptest.NewRequest(http.MethodGet, "/index.html", nil)
+		rrBlocked := httptest.NewRecorder()
+		handler.ServeHTTP(rrBlocked, reqBlocked)
+		if rrBlocked.Code != http.StatusForbidden {
+			t.Errorf("expected /index.html to be blocked by catch-all blockPatterns, got %d", rrBlocked.Code)
+		}
+	})
+
+	t.Run("Double-escaped dots in allowPatterns over catch-all blockPatterns", func(t *testing.T) {
+		cfg := traefik_warden.CreateConfig()
+		cfg.EnableDefaultPatterns = false
+		cfg.EnableDefaultAllowPatterns = false
+		cfg.AllowPatterns = []string{`(?i)^/(favicon\\.ico|manifest\\.json)$`}
+		cfg.BlockPatterns = []string{`(?i)^/.*$`}
+
+		handler, err := traefik_warden.New(context.Background(), next, cfg, "double-escaped-allow")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		for _, p := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO", "/favicon.ico?v=1"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Errorf("expected %s to be allowed with double-escaped allowPatterns, got %d", p, rr.Code)
+			}
+		}
+
+		for _, p := range []string{"/index.html", "/faviconXico", "/favicon.ico/extra", "/sub/favicon.ico"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusForbidden {
+				t.Errorf("expected %s to be blocked by catch-all blockPatterns, got %d", p, rr.Code)
+			}
+		}
+	})
+
+	t.Run("Double-escaped dot normalization edge cases and blockPatterns untouched", func(t *testing.T) {
+		cfgBlock := traefik_warden.CreateConfig()
+		cfgBlock.EnableDefaultPatterns = false
+		cfgBlock.EnableDefaultAllowPatterns = false
+		cfgBlock.BlockPatterns = []string{`(?i)^/favicon\\.ico$`}
+
+		blockHandler, err := traefik_warden.New(context.Background(), next, cfgBlock, "double-escaped-block-untouched")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		reqFav := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+		rrFav := httptest.NewRecorder()
+		blockHandler.ServeHTTP(rrFav, reqFav)
+		if rrFav.Code != http.StatusOK {
+			t.Errorf("expected /favicon.ico to remain allowed when blockPatterns has literal \\\\., got %d", rrFav.Code)
+		}
+
+		cfgEdge := traefik_warden.CreateConfig()
+		cfgEdge.EnableDefaultPatterns = false
+		cfgEdge.EnableDefaultAllowPatterns = false
+		cfgEdge.AllowPatterns = []string{
+			`(?i)^/a\\\.b$`,  // 3 backslashes + dot
+			`(?i)^/c\\\\.d$`, // 4 backslashes + dot
+			`(?i)^/e[\\.]f$`, // char class containing \ and .
+		}
+		cfgEdge.BlockPatterns = []string{`(?i)^/.*$`}
+
+		edgeHandler, err := traefik_warden.New(context.Background(), next, cfgEdge, "double-escaped-edge")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		edgeCases := []struct {
+			path       string
+			expectCode int
+		}{
+			{`/a\.b`, http.StatusOK},
+			{`/a.b`, http.StatusForbidden},
+			{`/c\\Xd`, http.StatusOK},
+			{`/c\.d`, http.StatusForbidden},
+			{`/e\f`, http.StatusOK},
+			{`/e.f`, http.StatusOK},
+			{`/eXf`, http.StatusForbidden},
+		}
+		for _, tc := range edgeCases {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.URL.Path = tc.path
+			req.RequestURI = tc.path
+			rr := httptest.NewRecorder()
+			edgeHandler.ServeHTTP(rr, req)
+			if rr.Code != tc.expectCode {
+				t.Errorf("edge path %q: expected status %d, got %d", tc.path, tc.expectCode, rr.Code)
+			}
+		}
+	})
 }
 
 func TestRouteWarden_DisableDefaultAllowPatterns(t *testing.T) {
